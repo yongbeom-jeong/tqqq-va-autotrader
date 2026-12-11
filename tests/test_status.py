@@ -1,9 +1,10 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from config import Settings
-from main import build_status, choose_account, run_live
+from main import build_dry_run, build_status, choose_account, run_live
 from toss.client import TossAPIError, TossClient
 from toss.market import current_us_session
 
@@ -161,3 +162,109 @@ def test_live_run_closed_market_exits_successfully_without_order_calls():
     output = run_live(live_settings, TossClient(live_settings, session=session))
     assert output == "LIVE RUN\nUS market session: CLOSED\nNo orders submitted."
     assert [call[1].rsplit("/", 1)[-1] for call in session.calls] == ["token", "accounts", "US"]
+
+
+@pytest.fixture
+def krw_path(tmp_path):
+    path = tmp_path / "va.csv"
+    today = datetime.now(ZoneInfo("Asia/Seoul")).date()
+    path.write_text(
+        "date,target_value_krw,lower_band_krw,upper_band_krw\n"
+        f"{today},10000000,9000000,11000000\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def fx_result():
+    now = datetime.now(timezone.utc)
+    return {
+        "baseCurrency": "USD", "quoteCurrency": "KRW", "midRate": "1500", "rate": "1550",
+        "validFrom": (now - timedelta(seconds=30)).isoformat(),
+        "validUntil": (now + timedelta(minutes=5)).isoformat(),
+    }
+
+
+def rebalance_responses(fx_response, *, dry_run=False, usd_cash="1000", sgov_sellable="0"):
+    responses = [
+        FakeResponse(200, {"access_token": "token"}),
+        FakeResponse(200, {"result": [{"accountSeq": 1, "accountType": "BROKERAGE"}]}),
+        FakeResponse(200, {"result": {"today": {}}}),
+        FakeResponse(200, {"result": {"orders": []}}),
+        FakeResponse(200, {"result": {"items": [{"symbol": "TQQQ", "quantity": "100"}]}}),
+        FakeResponse(200, {"result": [{"symbol": "TQQQ", "lastPrice": "59", "currency": "USD"}]}),
+    ]
+    if dry_run:
+        responses.append(FakeResponse(200, {"result": [{"symbol": "SGOV", "lastPrice": "100", "currency": "USD"}]}))
+    return responses + [
+        FakeResponse(200, {"result": {"bids": [{"price": "58.95"}], "asks": [{"price": "59.25"}]}}),
+        FakeResponse(200, {"result": {"bids": [{"price": "100"}], "asks": [{"price": "100.01"}]}}),
+        FakeResponse(200, {"result": {"currency": "USD", "cashBuyingPower": usd_cash}}),
+        FakeResponse(200, {"result": {"sellableQuantity": "100"}}),
+        FakeResponse(200, {"result": {"sellableQuantity": sgov_sellable}}),
+        fx_response,
+    ]
+
+
+def test_dry_run_shows_converted_krw_band_and_usd_order(krw_path):
+    config = settings(va_path_file=krw_path)
+    session = FakeSession(rebalance_responses(FakeResponse(200, {"result": fx_result()}), dry_run=True))
+    output = build_dry_run(config, TossClient(config, session=session))
+    assert "Lower band: KRW 9,000,000.00 / $6,000.00" in output
+    assert "BUY 2 TQQQ @ $59.25 LIMIT" in output
+    assert [url.rsplit("/", 1)[-1] for method, url, _ in session.calls if method == "POST"] == ["token"]
+
+
+def test_live_run_converts_band_with_mid_rate_and_submits_usd_price(krw_path, tmp_path, monkeypatch):
+    monkeypatch.setattr("main.current_us_session", lambda _: "REGULAR")
+    config = settings(dry_run=False, va_path_file=krw_path, execution_state_file=tmp_path / "state.json")
+    session = FakeSession(rebalance_responses(FakeResponse(200, {"result": fx_result()})) + [
+        FakeResponse(200, {"result": {"orderId": "test-order"}}),
+        FakeResponse(200, {"result": {"status": "FILLED", "execution": {"filledQuantity": "2"}}}),
+    ])
+    output = run_live(config, TossClient(config, session=session))
+    assert "Initial decision: BUY" in output
+    assert session.calls[-3][2]["params"] == {"baseCurrency": "USD", "quoteCurrency": "KRW"}
+    order = session.calls[-2]
+    assert order[0] == "POST" and order[1].endswith("/api/v1/orders")
+    assert order[2]["json"]["price"] == "59.25"
+    assert order[2]["json"]["quantity"] == "2"
+
+
+def test_live_run_refreshes_fx_before_buying_tqqq_after_sgov_sale(krw_path, tmp_path, monkeypatch):
+    monkeypatch.setattr("main.current_us_session", lambda _: "REGULAR")
+    config = settings(dry_run=False, va_path_file=krw_path, execution_state_file=tmp_path / "state.json")
+    initial = rebalance_responses(
+        FakeResponse(200, {"result": fx_result()}), usd_cash="0", sgov_sellable="2",
+    )
+    after_sale = rebalance_responses(FakeResponse(200, {"result": {**fx_result(), "midRate": "1600"}}))
+    session = FakeSession(initial + [
+        FakeResponse(200, {"result": {"orderId": "sgov-sale"}}),
+        FakeResponse(200, {"result": {"status": "FILLED", "execution": {"filledQuantity": "2"}}}),
+    ] + after_sale[4:])
+    run_live(config, TossClient(config, session=session))
+    orders = [args["json"] for method, url, args in session.calls if method == "POST" and url.endswith("/orders")]
+    assert [(order["side"], order["symbol"]) for order in orders] == [("SELL", "SGOV")]
+    assert sum(url.endswith("/exchange-rate") for _, url, _ in session.calls) == 2
+
+
+@pytest.mark.parametrize("problem", ["unavailable", "wrong_pair", "expired", "invalid_rate"])
+def test_live_run_blocks_orders_without_valid_fx(problem, krw_path, tmp_path, monkeypatch):
+    monkeypatch.setattr("main.current_us_session", lambda _: "REGULAR")
+    config = settings(dry_run=False, va_path_file=krw_path, execution_state_file=tmp_path / "state.json")
+    result = fx_result()
+    if problem == "unavailable":
+        response = FakeResponse(404, {"error": {"code": "exchange-rate-not-found"}})
+    else:
+        if problem == "wrong_pair":
+            result.update(baseCurrency="KRW", quoteCurrency="USD")
+        elif problem == "expired":
+            result["validUntil"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        else:
+            result["midRate"] = "NaN"
+        response = FakeResponse(200, {"result": result})
+    session = FakeSession(rebalance_responses(response))
+    with pytest.raises((TossAPIError, ValueError), match="exchange.rate|midRate"):
+        run_live(config, TossClient(config, session=session))
+    assert [url.rsplit("/", 1)[-1] for method, url, _ in session.calls if method == "POST"] == ["token"]
+    assert not config.execution_state_file.exists()

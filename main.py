@@ -14,7 +14,7 @@ from toss.account import AccountAPI
 from toss.client import TossAPIError, TossClient
 from toss.market import MarketAPI, current_us_session
 from toss.orders import OrdersAPI
-from va.calculator import Decision, OrderLeg, build_rebalance_plan
+from va.calculator import Decision, OrderLeg, RebalancePlan, build_rebalance_plan
 from va.path import VAPath
 
 
@@ -113,7 +113,7 @@ def build_dry_run(
     account_seq = choose_account(account_api.accounts(), settings.account_seq)
     calendar = market.us_calendar()
     today = run_date or datetime.now(ZoneInfo("Asia/Seoul")).date()
-    path = VAPath.from_csv(settings.va_path_file).for_date(today)
+    path_krw = VAPath.from_csv(settings.va_path_file).for_date(today)
 
     open_orders = orders_api.open_orders(account_seq)
     relevant_orders = [
@@ -142,8 +142,10 @@ def build_dry_run(
     # Keep the strategy independent of aggregate account value: only TQQQ is
     # compared with the VA band, while SGOV is the reserve asset.
     current_value = tqqq_quantity * tqqq_last
+    krw_per_usd = market.usd_krw_mid_rate()
+    path_usd = path_krw.to_usd(krw_per_usd)
     plan = build_rebalance_plan(
-        path=path,
+        path=path_usd,
         current_value=current_value,
         tqqq_last=tqqq_last,
         tqqq_bid=_best_price(tqqq_book, "bid", settings.symbol),
@@ -163,13 +165,15 @@ def build_dry_run(
         f"Account: seq={account_seq}",
         f"US market session: {current_us_session(calendar)}",
         "",
-        "VA Path",
-        f"Lower band: {money(path.lower_band)}",
-        f"Target value: {money(path.target_value)}",
-        f"Upper band: {money(path.upper_band)}",
+        f"Toss USD/KRW midRate: {krw_per_usd} KRW per USD",
+        "VA Path (KRW / USD equivalent)",
+        f"Lower band: {money(path_krw.lower_band, 'KRW')} / {money(path_usd.lower_band)}",
+        f"Target value: {money(path_krw.target_value, 'KRW')} / {money(path_usd.target_value)}",
+        f"Upper band: {money(path_krw.upper_band, 'KRW')} / {money(path_usd.upper_band)}",
         "",
         "Portfolio",
-        f"TQQQ: {tqqq_quantity} shares @ {money(tqqq_last)} = {money(current_value)}",
+        f"TQQQ: {tqqq_quantity} shares @ {money(tqqq_last)} = "
+        f"{money(current_value)} / {money(current_value * krw_per_usd, 'KRW')}",
         f"SGOV: {sgov_quantity} shares @ {money(sgov_last)}",
         f"USD buying power: {money(buying_power.get('cashBuyingPower'))}",
         "",
@@ -199,10 +203,12 @@ def build_dry_run(
     return "\n".join(lines)
 
 
-def collect_rebalance_plan(settings: Settings, client: TossClient, account_seq: str):
+def collect_rebalance_plan(
+    settings: Settings, client: TossClient, account_seq: str,
+) -> tuple[RebalancePlan, Decimal]:
     market, account_api = MarketAPI(client), AccountAPI(client)
     today = datetime.now(ZoneInfo("Asia/Seoul")).date()
-    path = VAPath.from_csv(settings.va_path_file).for_date(today)
+    path_krw = VAPath.from_csv(settings.va_path_file).for_date(today)
     holdings = account_api.holdings(account_seq)
     tqqq_holding = _holding(holdings, settings.symbol)
     tqqq_price = market.price(settings.symbol)
@@ -210,17 +216,20 @@ def collect_rebalance_plan(settings: Settings, client: TossClient, account_seq: 
     sgov_book = market.orderbook(settings.reserve_symbol)
     tqqq_last = _decimal(tqqq_price.get("lastPrice"), "TQQQ last price")
     tqqq_quantity = _decimal(tqqq_holding.get("quantity", "0") if tqqq_holding else "0", "TQQQ quantity")
-    return build_rebalance_plan(
-        path=path, current_value=tqqq_quantity * tqqq_last, tqqq_last=tqqq_last,
+    usd_buying_power = _decimal(account_api.buying_power(account_seq).get("cashBuyingPower"), "USD buying power")
+    tqqq_sellable = _decimal(account_api.sellable_quantity(account_seq, settings.symbol).get("sellableQuantity"), "TQQQ sellable")
+    sgov_sellable = _decimal(account_api.sellable_quantity(account_seq, settings.reserve_symbol).get("sellableQuantity"), "SGOV sellable")
+    krw_per_usd = market.usd_krw_mid_rate()
+    plan = build_rebalance_plan(
+        path=path_krw.to_usd(krw_per_usd), current_value=tqqq_quantity * tqqq_last, tqqq_last=tqqq_last,
         tqqq_bid=_best_price(tqqq_book, "bid", settings.symbol),
         tqqq_ask=_best_price(tqqq_book, "ask", settings.symbol),
         sgov_bid=_best_price(sgov_book, "bid", settings.reserve_symbol),
         sgov_ask=_best_price(sgov_book, "ask", settings.reserve_symbol),
-        usd_buying_power=_decimal(account_api.buying_power(account_seq).get("cashBuyingPower"), "USD buying power"),
-        tqqq_sellable=_decimal(account_api.sellable_quantity(account_seq, settings.symbol).get("sellableQuantity"), "TQQQ sellable"),
-        sgov_sellable=_decimal(account_api.sellable_quantity(account_seq, settings.reserve_symbol).get("sellableQuantity"), "SGOV sellable"),
+        usd_buying_power=usd_buying_power, tqqq_sellable=tqqq_sellable, sgov_sellable=sgov_sellable,
         tqqq_symbol=settings.symbol, reserve_symbol=settings.reserve_symbol,
     )
+    return plan, krw_per_usd
 
 
 def run_live(settings: Settings, client: TossClient) -> str:
@@ -235,24 +244,29 @@ def run_live(settings: Settings, client: TossClient) -> str:
                 if o.get("symbol", "").upper() in {settings.symbol, settings.reserve_symbol}]
     if relevant:
         raise RuntimeError("An open TQQQ/SGOV order already exists; live execution stopped.")
-    initial = collect_rebalance_plan(settings, client, account_seq)
+    initial, krw_per_usd = collect_rebalance_plan(settings, client, account_seq)
+    fx_summary = f"Toss USD/KRW midRate: {krw_per_usd} KRW per USD"
     if initial.constrained:
         raise RuntimeError(initial.reason or "Rebalance plan is constrained.")
     if initial.decision is Decision.HOLD:
-        return "LIVE RUN\nDecision: HOLD\nNo orders submitted."
+        return f"LIVE RUN\n{fx_summary}\nDecision: HOLD\nNo orders submitted."
 
     def reserve_quote():
         book = market.orderbook(settings.reserve_symbol)
         return (_best_price(book, "bid", settings.reserve_symbol),
                 _best_price(book, "ask", settings.reserve_symbol))
 
+    def refresh_plan() -> RebalancePlan:
+        plan, _ = collect_rebalance_plan(settings, client, account_seq)
+        return plan
+
     engine = ExecutionEngine(
         settings, orders_api, account_seq, StateStore(settings.execution_state_file),
-        lambda: collect_rebalance_plan(settings, client, account_seq), reserve_quote,
+        refresh_plan, reserve_quote,
         lambda: _decimal(account_api.buying_power(account_seq).get("cashBuyingPower"), "USD buying power"),
     )
     results = engine.run(initial)
-    lines = ["LIVE RUN COMPLETE", f"Initial decision: {initial.decision.value}"]
+    lines = ["LIVE RUN COMPLETE", fx_summary, f"Initial decision: {initial.decision.value}"]
     for item in results:
         execution = item.get("execution") or {}
         lines.append(

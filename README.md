@@ -60,7 +60,7 @@ Copy-Item .env.example .env
 
 기본 VA 경로는 `data/va_path.csv`입니다. 다른 파일을 사용하려면 `.env`의
 `VA_PATH_FILE`을 변경하세요. 날짜는 한국시간 기준 `YYYY-MM-DD`, 금액은 `$`와
-천 단위 쉼표가 없는 USD 숫자로 입력합니다.
+`₩`, 천 단위 쉼표가 없는 원화(KRW) 숫자로 입력합니다.
 
 ## VA 경로 CSV 유지보수
 
@@ -72,20 +72,19 @@ Copy-Item .env.example .env
 첫 줄과 열 순서는 다음 형식을 그대로 유지합니다.
 
 ```csv
-date,target_value,lower_band,upper_band
+date,target_value_krw,lower_band_krw,upper_band_krw
 YYYY-MM-DD,목표가,밴드하단,밴드상단
 ```
 
 두 번째 줄은 형식 설명용이며 실제 파일에는 엑셀에서 확인한 숫자를 입력합니다.
 
 - `date`: 한국시간 기준 날짜, `YYYY-MM-DD`
-- `target_value`: 해당 날짜의 목표 가치
-- `lower_band`: 매수 판단에 사용하는 밴드 하단
-- `upper_band`: 매도 판단에 사용하는 밴드 상단
-- 금액: USD 숫자만 입력하며 `$`와 천 단위 쉼표는 넣지 않음
-- 각 날짜는 한 번만 입력하며 `0 < lower_band < target_value < upper_band`를 만족해야 함
+- `target_value_krw`: 해당 날짜의 원화 목표 가치
+- `lower_band_krw`: 매수 판단에 사용하는 원화 밴드 하단
+- `upper_band_krw`: 매도 판단에 사용하는 원화 밴드 상단
+- 각 날짜는 한 번만 입력하며 `0 < lower_band_krw < target_value_krw < upper_band_krw`를 만족해야 함
 
-엑셀에서 복사할 때는 수식 자체가 아니라 계산된 값을 소수점 둘째 자리까지
+엑셀 `Sheet3`에서 복사할 때는 계산된 원화 값을 소수점 둘째 자리까지
 입력합니다. 기존 마지막 행 아래에 날짜순으로 추가하고 헤더를 다시 붙이지 않습니다.
 갱신 후 Windows 개발 PC에서 다음 명령으로 변경 내용과 테스트를 확인합니다.
 
@@ -124,6 +123,11 @@ systemctl list-timers --no-pager tqqq-va-autotrader.timer
 이미지를 다시 빌드하거나 systemd 서비스를 다시 설치할 필요가 없습니다. 코드나
 의존성, `Dockerfile`이 변경된 경우에만 별도로 이미지를 다시 빌드합니다.
 
+달러 경로에서 원화 경로로 처음 전환할 때는 새 코드와 CSV를 함께 받아야 합니다.
+타이머를 멈춘 상태에서 `git pull`한 뒤 `docker compose build trader`로 이미지를
+다시 빌드하고 타이머를 시작하세요. 사용자 지정 `VA_PATH_FILE`도 위 원화 형식을
+사용해야 합니다. 기존 달러 형식의 CSV는 오류로 중단됩니다.
+
 ## Status
 
 ```powershell
@@ -139,6 +143,10 @@ TQQQ 미체결 주문을 조회합니다. API 오류에는 상태 코드, 오류
 ```powershell
 python main.py dry-run
 ```
+
+토스증권의 USD/KRW 매매기준율(`midRate`, 달러당 원화)로 당일 원화 목표값과
+밴드를 나눠 달러로 환산한 뒤, TQQQ의 달러 평가액과 비교합니다. `dry-run`에는
+사용한 환율과 원화·달러 기준을 함께 표시합니다. 환율만 변해도 매매 판단이 달라질 수 있습니다.
 
 오늘 TQQQ 가치가 밴드 안이면 `HOLD`입니다. 하단 밖이면 밴드에 진입할 TQQQ
 수량을 올림 계산하고, USD 현금이 부족하면 필요한 SGOV 매도 수량을 먼저
@@ -166,7 +174,7 @@ ORDER_POLL_INTERVAL_SECONDS=2
 python main.py run
 ```
 
-엔진은 지정가 정수 주문만 사용합니다. 한 번에 주문 하나만 제출하고, 첫 주문이
+엔진은 달러 가격의 정수 수량 지정가 주문을 사용합니다. 한 번에 주문 하나만 제출하고, 첫 주문이
 terminal 상태가 된 뒤 계좌와 시세를 다시 조회해 두 번째 주문을 계산합니다.
 타임아웃이면 주문을 취소하고 원주문 상태가 확정될 때까지 신규 주문을 차단합니다.
 
@@ -180,6 +188,7 @@ terminal 상태가 된 뒤 계좌와 시세를 다시 조회해 두 번째 주�
 - 미국장이 닫혀 있음
 - TQQQ 또는 SGOV 미체결 주문이 이미 있음
 - CSV에 오늘 날짜가 없거나 밴드가 잘못됨
+- 토스 USD/KRW 매매기준율을 확인할 수 없거나 환율 유효기간이 지남
 - 밴드 진입에 필요한 매도가능수량이 부족함
 - 개별 주문 예상금액이 `MAX_ORDER_AMOUNT_USD`를 초과함
 - 이전 실행 상태가 불명확하거나 다른 실행 프로세스가 존재함

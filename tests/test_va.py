@@ -68,7 +68,7 @@ def test_sell_uses_ceiling_then_estimates_whole_sgov_shares():
 def test_path_csv_rejects_duplicate_dates(tmp_path):
     csv_file = tmp_path / "path.csv"
     csv_file.write_text(
-        "date,target_value,lower_band,upper_band\n"
+        "date,target_value_krw,lower_band_krw,upper_band_krw\n"
         "2026-08-07,100,90,112\n"
         "2026-08-07,101,91,113\n",
         encoding="utf-8",
@@ -80,10 +80,20 @@ def test_path_csv_rejects_duplicate_dates(tmp_path):
 def test_path_requires_exact_date(tmp_path):
     csv_file = tmp_path / "path.csv"
     csv_file.write_text(
-        "date,target_value,lower_band,upper_band\n2026-08-07,100,90,112\n",
+        "date,target_value_krw,lower_band_krw,upper_band_krw\n2026-08-07,100,90,112\n",
         encoding="utf-8",
     )
     path = VAPath.from_csv(csv_file)
     assert path.for_date(date(2026, 8, 7)).target_value == D("100")
     with pytest.raises(ValueError, match="No VA path entry"):
         path.for_date(date(2026, 8, 8))
+
+
+def test_path_rejects_legacy_usd_csv(tmp_path):
+    csv_file = tmp_path / "path.csv"
+    csv_file.write_text(
+        "date,target_value,lower_band,upper_band\n2026-08-07,100,90,112\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="target_value_krw"):
+        VAPath.from_csv(csv_file)
